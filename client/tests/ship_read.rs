@@ -3,7 +3,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use reth_primitives::B256;
+use alloy::primitives::B256;
 use serde_json::Value;
 use std::sync::Arc;
 use telos_consensus_client::client::ConsensusClient;

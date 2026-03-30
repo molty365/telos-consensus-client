@@ -1,15 +1,14 @@
-use alloy::primitives::private::alloy_rlp::{Decodable, Error, Header};
-use alloy::primitives::{Bytes, Parity, Signature, TxKind, U256};
+use alloy::primitives::{Bytes, Signature, TxKind, U256};
 use alloy_consensus::{SignableTransaction, Signed, TxLegacy};
-
-use alloy_rlp::Result;
+use alloy_rlp::{Decodable, Error, Header, Result};
 use bytes::Buf;
 use tracing::error;
 
 fn decode_fields(data: &mut &[u8]) -> Result<TxLegacy, Error> {
     let nonce = u64::decode(data).map_err(|_| Error::Custom("Failed to decode nonce"))?;
     let gas_price = u128::decode(data).map_err(|_| Error::Custom("Failed to decode gas price"))?;
-    let gas_limit = u128::decode(data).map_err(|_| Error::Custom("Failed to decode gas limit"))?;
+    let gas_limit_raw = u128::decode(data).map_err(|_| Error::Custom("Failed to decode gas limit"))?;
+    let gas_limit: u64 = gas_limit_raw.try_into().unwrap_or(u64::MAX);
     let to = TxKind::decode(data).map_err(|_| Error::Custom("Failed to decode to"))?;
     let value = decode_telos_u256(data).map_err(|_| Error::Custom("Failed to decode value"))?;
     let input = Bytes::decode(data).map_err(|_| Error::Custom("Failed to decode input"))?;
@@ -62,11 +61,14 @@ impl TelosTxDecodable for TxLegacy {
                     } else if buf[0] == 0 {
                         buf.advance(buf.len());
                     } else {
-                        let decoded_signature = Signature::decode_rlp_vrs(buf)?;
+                        let decoded_signature = Signature::decode_rlp_vrs(buf, |buf| {
+                            let v = u64::decode(buf)?;
+                            Ok(v % 2 != 0)
+                        })?;
                         let v = decoded_signature.v();
                         let r = decoded_signature.r();
                         let s = decoded_signature.s();
-                        if v.to_u64() != 0 || r != U256::ZERO || s != U256::ZERO {
+                        if (v as u64) != 0 || r != U256::ZERO || s != U256::ZERO {
                             return Err(Error::Custom(
                                 "Unsigned Telos Native trx with signature data",
                             ));
@@ -80,16 +82,21 @@ impl TelosTxDecodable for TxLegacy {
                     return Err(Error::Custom("Trx without signature"));
                 }
 
-                let parity: Parity = Decodable::decode(buf)?;
+                let v = u64::decode(buf).map_err(|_| Error::Custom("Failed to decode v"))?;
                 let r = decode_telos_u256(buf)?;
                 let s = decode_telos_u256(buf)?;
 
-                Signature::from_rs_and_parity(r, s, parity)
-                    .map_err(|_| Error::Custom("attempted to decode invalid field element"))?
+                // EIP-155: v = chain_id * 2 + 35 + y_parity
+                // Pre-EIP-155: v = 27 + y_parity
+                if v >= 35 {
+                    let chain_id = (v - 35) / 2;
+                    tx.chain_id = Some(chain_id);
+                }
+                let y_parity = v % 2 != 0;
+
+                Signature::new(r, s, y_parity)
             }
         };
-
-        tx.chain_id = sig.v().chain_id();
 
         let signed = tx.into_signed(sig);
         if buf.len() + header.payload_length == original_len || buf.iter().all(|&b| b == 128) {

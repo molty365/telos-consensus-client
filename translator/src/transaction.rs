@@ -1,14 +1,14 @@
 use crate::rlp::telos_rlp_decode::TelosTxDecodable;
 use crate::types::evm_types::{PrintedReceipt, RawAction, TransferAction, WithdrawAction};
 use crate::types::translator_types::NameToAddressCache;
-use alloy::primitives::private::alloy_rlp::Error;
 use alloy::primitives::TxKind::Call;
 use alloy::primitives::{Address, Bloom, Log, Signature, B256, U256};
-use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
-use alloy_rlp::Decodable;
+use alloy_consensus::transaction::RlpEcdsaDecodableTx;
+use alloy_consensus::{ReceiptWithBloom, SignableTransaction, TxEnvelope, TxLegacy};
+use alloy_rlp::{Decodable, Error};
 use antelope::chain::checksum::Checksum256;
 use num_bigint::{BigUint, ToBigUint};
-use reth_primitives::{Receipt, ReceiptWithBloom};
+use reth_primitives::Receipt;
 
 const ADDRESS_HEX_SIZE: usize = 42;
 
@@ -17,7 +17,7 @@ pub fn make_unique_vrs(
     sender_address: Address,
     trx_index: usize,
 ) -> Signature {
-    let v = 42u64;
+    let v = true; // parity is now a bool in alloy 1.x (42 was even, so y_parity = false, but original used 42 as raw v)
     let hash_biguint = BigUint::from_bytes_be(&block_hash_native.data);
     let trx_index_biguint: BigUint = trx_index.to_biguint().unwrap();
     let r_biguint = hash_biguint + trx_index_biguint;
@@ -26,7 +26,7 @@ pub fn make_unique_vrs(
     s_bytes[..20].copy_from_slice(sender_address.as_slice());
     let r = U256::from_be_slice(r_biguint.to_bytes_be().as_slice());
     let s = U256::from_be_slice(&s_bytes);
-    Signature::from_rs_and_parity(r, s, v).expect("Failed to create signature")
+    Signature::new(r, s, v)
 }
 
 #[derive(Clone, Debug)]
@@ -48,7 +48,7 @@ impl TelosEVMTransaction {
         let tx_raw = &mut raw.tx.as_slice();
 
         if tx_raw[0] >= 0xc0 && tx_raw[0] <= 0xfe {
-            let mut signed_legacy_result = TxLegacy::decode_signed_fields(tx_raw);
+            let mut signed_legacy_result = TxLegacy::rlp_decode_signed(tx_raw);
             // If we fail to decode with the strict RLP from reth,
             // and we don't have a raw.sender which suggests a native signed trx
             // then try the telos legacy decode without passing a signature
@@ -131,9 +131,7 @@ impl TelosEVMTransaction {
         };
 
         let sig = make_unique_vrs(block_hash, Address::ZERO, trx_index);
-        let signed_legacy = tx_legacy.clone().into_signed(sig);
-        let mut raw: Vec<u8> = vec![];
-        tx_legacy.encode_with_signature_fields(&sig, &mut raw);
+        let signed_legacy = tx_legacy.into_signed(sig);
         let envelope = TxEnvelope::Legacy(signed_legacy);
         Ok(TelosEVMTransaction {
             envelope,
@@ -219,7 +217,7 @@ impl TelosEVMTransaction {
         self.receipt.gasused.parse().unwrap()
     }
 
-    pub fn receipt(&self, cumulative_gas_used: u64) -> ReceiptWithBloom {
+    pub fn receipt(&self, cumulative_gas_used: u64) -> ReceiptWithBloom<Receipt> {
         let tx_gas_used = u64::from_str_radix(&self.receipt.gasused, 16).unwrap();
         let logs = self.receipt.logs.clone();
         let mut bloom = Bloom::default();
@@ -234,7 +232,7 @@ impl TelosEVMTransaction {
                 logs,
                 success,
             },
-            bloom,
+            logs_bloom: bloom,
         }
     }
 }

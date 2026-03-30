@@ -3,11 +3,11 @@ use crate::config::{AppConfig, CliArgs};
 use crate::data::{self, Database, Lib};
 use crate::execution_api_client::{ExecutionApiClient, ExecutionApiError, RpcRequest};
 use crate::json_rpc::JsonResponseBody;
+use alloy::primitives::B256;
+use alloy_consensus::BlockHeader;
 use alloy_rpc_types::Block;
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated};
 use eyre::{Context, Result};
-use reth_primitives::revm_primitives::bitvec::macros::internal::funty::Fundamental;
-use reth_primitives::B256;
 use serde_json::json;
 use telos_translator_rs::block::TelosEVMBlock;
 use tokio::sync::mpsc;
@@ -107,8 +107,8 @@ impl ConsensusClient {
 
     fn latest_evm_block(&self) -> Option<(u32, String)> {
         let latest = self.latest_finalized_executor_block.as_ref()?;
-        let (number, hash) = (latest.header.number, latest.header.hash);
-        Some((number.as_u32(), hash.to_string()))
+        let (number, hash) = (latest.header.number(), latest.header.hash);
+        Some((number as u32, hash.to_string()))
     }
 
     pub fn is_in_start_stop_range(&self, block: u32) -> bool {
@@ -124,10 +124,10 @@ impl ConsensusClient {
             &self.latest_executor_block,
         ) {
             (None, None) => false,
-            (None, Some(latest)) => block < latest.header.number,
+            (None, Some(latest)) => block < latest.header.number(),
             (Some(_), None) => unreachable!(),
             (Some(valid), Some(latest)) => {
-                valid.header.number <= block && block <= latest.header.number
+                valid.header.number() <= block && block <= latest.header.number()
             }
         }
     }
@@ -135,7 +135,7 @@ impl ConsensusClient {
     pub fn latest_evm_number(&self) -> Option<u32> {
         self.latest_finalized_executor_block
             .as_ref()
-            .map(|block| block.header.number.as_u32())
+            .map(|block| block.header.number() as u32)
     }
 
     pub fn sync_range(&self) -> Option<u32> {
@@ -201,7 +201,7 @@ impl ConsensusClient {
 
             let block_hash = block.block_hash;
 
-            if self.is_in_check_range(block_num.as_u64()) {
+            if self.is_in_check_range(block_num as u64) {
                 debug!("Checking if block {block_num} exists...");
                 let evm_block = self
                     .execution_api
