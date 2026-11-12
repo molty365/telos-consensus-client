@@ -1,4 +1,4 @@
-use crate::transaction::TelosEVMTransaction;
+use crate::transaction::{TelosEVMTransaction, TelosTxEnvelope};
 use crate::types::env::{ANTELOPE_EPOCH_MS, ANTELOPE_INTERVAL_MS, DEFAULT_GAS_LIMIT};
 use crate::types::evm_types::{
     AccountRow, AccountStateRow, CreateAction, EvmContractConfigRow, OpenWalletAction,
@@ -26,6 +26,12 @@ use std::collections::HashMap;
 use tracing::{debug, warn};
 
 const MINIMUM_FEE_PER_GAS: u128 = 7;
+
+fn bounded_dynamic_gas_limit(transaction_limit: u128, cumulative_gas_used: u64) -> u128 {
+    transaction_limit
+        .saturating_add(u128::from(cumulative_gas_used))
+        .min(u128::from(u64::MAX))
+}
 
 pub trait BasicTrace {
     fn action_name(&self) -> u64;
@@ -245,7 +251,19 @@ impl ProcessingEVMBlock {
 
     fn add_transaction(&mut self, transaction: TelosEVMTransaction) {
         let full_receipt = transaction.receipt(self.cumulative_gas_used);
-        let gas_limit = transaction.envelope.gas_limit() + self.cumulative_gas_used as u128;
+        // Signed gas limits can span U256, while payload gas counters are u64.
+        // Bound the adapter and its cumulative allowance before constructing the
+        // header, so its hash cannot disagree with a later truncated payload.
+        let gas_limit = match &transaction.envelope {
+            TelosTxEnvelope::WideLegacy(wire) if wire.gas_limit > U256::from(u64::MAX) => {
+                bounded_dynamic_gas_limit(
+                    transaction.envelope.gas_limit(),
+                    self.cumulative_gas_used,
+                )
+            }
+            // Preserve the established dynamic header rule for ordinary limits.
+            _ => transaction.envelope.gas_limit() + self.cumulative_gas_used as u128,
+        };
         self.cumulative_gas_used = full_receipt.receipt.cumulative_gas_used;
         self.transactions.push((transaction, full_receipt));
 
@@ -570,3 +588,21 @@ impl PartialEq for ProcessingEVMBlock {
 }
 
 impl Eq for ProcessingEVMBlock {}
+
+#[cfg(test)]
+mod gas_limit_tests {
+    use super::bounded_dynamic_gas_limit;
+
+    #[test]
+    fn wide_header_allowance_never_wraps_after_prior_transactions() {
+        assert_eq!(
+            bounded_dynamic_gas_limit(u64::MAX.into(), 21_000),
+            u64::MAX as u128
+        );
+        assert_eq!(
+            bounded_dynamic_gas_limit(u128::MAX, u64::MAX),
+            u64::MAX as u128
+        );
+        assert_eq!(bounded_dynamic_gas_limit(21_000, 42_000), 63_000);
+    }
+}

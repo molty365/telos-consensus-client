@@ -1,13 +1,14 @@
 use alloy::primitives::{keccak256, Address, Signature, B256, U256};
 use rlp::{Rlp, RlpStream};
 
-/// A canonical signed legacy transaction retaining the native contract's full-width gas price.
+/// A canonical signed legacy transaction retaining full-width native gas fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyWire {
     raw: Vec<u8>,
     fields: Vec<Vec<u8>>,
     hash: B256,
     pub gas_price: U256,
+    pub gas_limit: U256,
     pub chain_id: Option<u64>,
 }
 
@@ -30,8 +31,8 @@ impl LegacyWire {
                 return Err("noncanonical or oversized integer");
             }
         }
-        if fields[0].len() > 8 || fields[2].len() > 8 || fields[6].len() > 8 {
-            return Err("nonce, gas limit or signature v exceeds u64");
+        if fields[0].len() > 8 || fields[6].len() > 8 {
+            return Err("nonce or signature v exceeds u64");
         }
         if !fields[3].is_empty() && fields[3].len() != 20 {
             return Err("invalid recipient length");
@@ -49,6 +50,7 @@ impl LegacyWire {
             raw: raw.to_vec(),
             hash: keccak256(raw),
             gas_price: U256::from_be_slice(&fields[1]),
+            gas_limit: U256::from_be_slice(&fields[2]),
             fields,
             chain_id,
         })
@@ -106,10 +108,14 @@ impl LegacyWire {
         &self.hash
     }
 
-    pub fn gas_limit(&self) -> u64 {
-        self.fields[2]
-            .iter()
-            .fold(0u64, |n, b| (n << 8) | u64::from(*b))
+    pub fn requires_wide_envelope(&self) -> bool {
+        self.gas_price > U256::from(u128::MAX) || self.gas_limit > U256::from(u64::MAX)
+    }
+
+    /// The Engine API and execution engine use u64 gas counters. This bound is
+    /// an execution/header adapter only; signed bytes and hashes remain full-width.
+    pub fn bounded_gas_limit(&self) -> u64 {
+        self.gas_limit.min(U256::from(u64::MAX)).to::<u64>()
     }
 
     pub fn recover_sender(&self) -> Result<Address, &'static str> {

@@ -97,13 +97,22 @@ impl Translator {
             mpsc::channel::<ProcessingEVMBlock>(self.config.final_message_channel_size);
 
         // Start the final processing task
-        let final_processor_handle = tokio::spawn(final_processor(
-            self.config.clone(),
-            api_client,
-            finalize_rx,
-            output_tx,
-            self.shutdown_tx.clone(),
-        ));
+        let final_config = self.config.clone();
+        let final_shutdown_tx = self.shutdown_tx.clone();
+        let final_processor_handle = tokio::spawn(async move {
+            let result = final_processor(
+                final_config,
+                api_client,
+                finalize_rx,
+                output_tx,
+                final_shutdown_tx,
+            )
+            .await;
+            if let Err(ref error) = result {
+                tracing::error!("Final processor failed: {error:#}");
+            }
+            result
+        });
 
         let evm_block_processor_handle = tokio::spawn(evm_block_processor(process_rx, finalize_tx));
 

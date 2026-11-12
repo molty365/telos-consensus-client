@@ -12,6 +12,7 @@ use telos_translator_rs::types::ship_types::ShipResult;
 use telos_translator_rs::types::translator_types::NameToAddressCache;
 
 const INCIDENT: &str = "f88502a02000000000000000000000000000000000000000000000000000000000000000825208948cd843a5dfd59eaddac79a339ca8f5cbfb2b3f02865af3107a40008075a0fcebf0912eca7e2fa9783f26ff68aeaa1eaa4771b2bbd5963b02a648565e7a5aa01ba9d229e453e511bce1559900a756373b7642d7013bf6ac9be579f032c436fe";
+const WIDE_LIMIT: &str = "f884048605988725023d9b2dbf9d8ece375ea1553734dfa5d7b6deb682d025b0e6298128bfc4948cd843a5dfd59eaddac79a339ca8f5cbfb2b3f02865af3107a40008076a09cb3fd91536a224e49a043f1d54310030b35681ecb5aa04cae0737b700e1e0c5a0234fa249296ace3f39d434cb68fb7af05bd9df731d7b389fbed1a5273e95cf77";
 
 fn receipt() -> PrintedReceipt {
     PrintedReceipt {
@@ -271,4 +272,133 @@ async fn captured_native_block_translates_with_original_transaction_and_receipt_
         header.receipts_root.to_string(),
         "0x056b23fbba480696b65fe5a59b8f2148a1299103c4f57df839233af2cf4ca2d2"
     );
+}
+
+#[tokio::test]
+async fn gas_limit_u64_and_u128_boundaries_preserve_wire_hash_and_sender() {
+    // Generated independently with Python eth-account, rlp and eth-utils.
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/wide-gas-limit-boundaries.json")).unwrap();
+    for fixture in fixtures.as_array().unwrap() {
+        let limit: U256 = fixture["gas_limit"].as_str().unwrap().parse().unwrap();
+        let raw = hex::decode(fixture["raw"].as_str().unwrap()).unwrap();
+        let wire = telos_translator_rs::rlp::wide_legacy::LegacyWire::decode(&raw).unwrap();
+        assert_eq!(wire.gas_limit, limit);
+        assert_eq!(wire.bounded_gas_limit(), u64::MAX);
+        assert_eq!(wire.hash().to_string(), fixture["hash"].as_str().unwrap());
+        assert_eq!(
+            wire.recover_sender().unwrap().to_string().to_lowercase(),
+            fixture["sender"].as_str().unwrap()
+        );
+        let tx = decode(41, raw.clone()).await.unwrap();
+        assert_eq!(
+            matches!(&tx.envelope, TelosTxEnvelope::WideLegacy(_)),
+            limit > U256::from(u64::MAX)
+        );
+        assert_eq!(tx.envelope.gas_limit(), u128::from(u64::MAX));
+        let mut encoded = vec![];
+        tx.envelope.encode_2718(&mut encoded);
+        assert_eq!(encoded, raw);
+        let mut trie = vec![];
+        tx.envelope.encode_for_trie(&mut trie).unwrap();
+        assert_eq!(trie, raw);
+    }
+}
+
+#[tokio::test]
+async fn native_unsigned_wide_limit_keeps_full_limit_in_synthetic_wire() {
+    let signed = hex::decode(WIDE_LIMIT).unwrap();
+    let fields = rlp::Rlp::new(&signed);
+    let mut unsigned = rlp::RlpStream::new_list(6);
+    for index in 0..6 {
+        unsigned.append(&fields.at(index).unwrap().data().unwrap());
+    }
+    let tx = TelosEVMTransaction::from_raw_action(
+        41,
+        0,
+        Checksum256::default(),
+        RawAction {
+            tx: unsigned.out().to_vec(),
+            sender: Some(
+                Checksum160::from_hex("a81803217967f4a8e5306057ef75c452685613ab").unwrap(),
+            ),
+            ..Default::default()
+        },
+        receipt(),
+    )
+    .await
+    .unwrap();
+    let TelosTxEnvelope::WideLegacy(wire) = tx.envelope else {
+        panic!("not a wide legacy transaction")
+    };
+    assert_eq!(wire.chain_id, Some(3));
+    assert_eq!(
+        wire.gas_limit,
+        U256::from_be_slice(fields.at(2).unwrap().data().unwrap())
+    );
+    assert_eq!(wire.bounded_gas_limit(), u64::MAX);
+}
+
+#[tokio::test]
+async fn captured_native_wide_limit_block_bounds_header_and_keeps_original_roots() {
+    let raw = include_bytes!("fixtures/native-454839376.ship.bin");
+    let mut result = ShipResult::default();
+    assert_eq!(result.unpack(raw), raw.len());
+    let ShipResult::GetBlocksResultV0(result) = result else {
+        panic!("not a native block")
+    };
+    let identity = result.this_block.clone().unwrap();
+    assert_eq!(identity.block_num, 454839376);
+    let mut block = ProcessingEVMBlock::new(ProcessingEVMBlockArgs {
+        chain_id: 41,
+        block_num: identity.block_num,
+        block_hash: identity.block_id.clone(),
+        prev_block_hash: result.prev_block.as_ref().map(|p| p.block_id.clone()),
+        lib_num: result.last_irreversible.block_num,
+        lib_hash: result.last_irreversible.block_id.clone(),
+        result,
+        skip_events: false,
+    });
+    block.deserialize();
+    let (header, payload) = block
+        .generate_evm_data(
+            Default::default(),
+            57,
+            &NameToAddressCache::new(APIClient::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(header.number, 454839319);
+    assert_eq!(header.gas_limit, u128::from(u64::MAX));
+    assert_eq!(payload.gas_limit, u64::MAX);
+    assert_eq!(payload.block_hash, header.hash_slow());
+    assert_eq!(payload.transactions.len(), 1);
+    assert_eq!(
+        payload.transactions[0].as_ref(),
+        hex::decode(WIDE_LIMIT).unwrap()
+    );
+    assert_eq!(payload.gas_used, 21000);
+    let transaction = &block.transactions[0].0;
+    let TelosTxEnvelope::WideLegacy(wire) = &transaction.envelope else {
+        panic!("not a wide legacy transaction")
+    };
+    // Independent Python eth-account, RLP and keccak from the captured native raw action.
+    assert_eq!(
+        wire.hash().to_string(),
+        "0x7da8021d719a9b50c266727d5dc93dffe167d1971a497e55666280b18f995bbf"
+    );
+    assert_eq!(
+        wire.recover_sender().unwrap().to_string().to_lowercase(),
+        "0xc96e7ddcd40638adef5f51adcd33d5e3f27c9f2a"
+    );
+    assert_eq!(
+        header.transactions_root.to_string(),
+        "0x9b093cfe49d1731b11158a16a14aecbb6a61ef57d9de457167cfb36c0b39a747"
+    );
+    assert_eq!(
+        header.receipts_root.to_string(),
+        "0x056b23fbba480696b65fe5a59b8f2148a1299103c4f57df839233af2cf4ca2d2"
+    );
+    assert_eq!(transaction.receipt.status, 1);
+    assert_eq!(transaction.receipt.charged_gas, "05988725023d");
 }

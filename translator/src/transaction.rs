@@ -59,7 +59,7 @@ impl TelosTxEnvelope {
     pub fn gas_limit(&self) -> u128 {
         match self {
             Self::Ethereum(tx) => tx.gas_limit(),
-            Self::WideLegacy(tx) => tx.gas_limit().into(),
+            Self::WideLegacy(tx) => tx.bounded_gas_limit().into(),
         }
     }
 
@@ -110,7 +110,7 @@ impl TelosEVMTransaction {
             if let Some(sender) = raw.sender.as_ref() {
                 let signature = make_unique_vrs(block_hash, Address::from(sender.data), trx_index);
                 if let Ok(wire) = LegacyWire::from_native_unsigned(&raw.tx, signature) {
-                    if wire.gas_price > U256::from(u128::MAX) {
+                    if wire.requires_wide_envelope() {
                         return Ok(Self {
                             envelope: TelosTxEnvelope::WideLegacy(wire),
                             receipt,
@@ -118,9 +118,9 @@ impl TelosEVMTransaction {
                     }
                 }
             }
-            // Retain U256 gas prices accepted by the native contract without changing signed bytes.
+            // Retain full native gas fields without changing signed bytes.
             if let Ok(wire) = LegacyWire::decode(&raw.tx) {
-                if wire.gas_price > U256::from(u128::MAX) {
+                if wire.requires_wide_envelope() {
                     if wire.chain_id.is_some_and(|id| id != chain_id) {
                         return Err(Error::Custom(
                             "wide legacy transaction has the wrong chain id",
