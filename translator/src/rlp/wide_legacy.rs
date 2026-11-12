@@ -1,0 +1,139 @@
+use alloy::primitives::{keccak256, Address, Signature, B256, U256};
+use rlp::{Rlp, RlpStream};
+
+/// A canonical signed legacy transaction retaining the native contract's full-width gas price.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyWire {
+    raw: Vec<u8>,
+    fields: Vec<Vec<u8>>,
+    hash: B256,
+    pub gas_price: U256,
+    pub chain_id: Option<u64>,
+}
+
+impl LegacyWire {
+    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+        let rlp = Rlp::new(raw);
+        if !rlp.is_list() || rlp.item_count().map_err(|_| "invalid list")? != 9 {
+            return Err("legacy transaction must contain nine fields");
+        }
+        let fields = (0..9)
+            .map(|i| {
+                rlp.at(i)
+                    .and_then(|x| x.data())
+                    .map(Vec::from)
+                    .map_err(|_| "invalid field")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for i in [0, 1, 2, 4, 6, 7, 8] {
+            if fields[i].len() > 32 || fields[i].first() == Some(&0) {
+                return Err("noncanonical or oversized integer");
+            }
+        }
+        if fields[0].len() > 8 || fields[2].len() > 8 || fields[6].len() > 8 {
+            return Err("nonce, gas limit or signature v exceeds u64");
+        }
+        if !fields[3].is_empty() && fields[3].len() != 20 {
+            return Err("invalid recipient length");
+        }
+        if encode(&fields) != raw {
+            return Err("noncanonical encoding or trailing bytes");
+        }
+        let v = fields[6].iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
+        let chain_id = match v {
+            27 | 28 => None,
+            35.. => Some((v - 35) / 2),
+            _ => return Err("invalid signature v"),
+        };
+        Ok(Self {
+            raw: raw.to_vec(),
+            hash: keccak256(raw),
+            gas_price: U256::from_be_slice(&fields[1]),
+            fields,
+            chain_id,
+        })
+    }
+
+    pub fn encoded(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub fn hash(&self) -> &B256 {
+        &self.hash
+    }
+
+    pub fn gas_limit(&self) -> u64 {
+        self.fields[2]
+            .iter()
+            .fold(0u64, |n, b| (n << 8) | u64::from(*b))
+    }
+
+    pub fn recover_sender(&self) -> Result<Address, &'static str> {
+        let v = self.fields[6]
+            .iter()
+            .fold(0u64, |n, b| (n << 8) | u64::from(*b));
+        let parity = if v >= 35 { (v - 35) % 2 } else { v - 27 };
+        Signature::from_rs_and_parity(
+            U256::from_be_slice(&self.fields[7]),
+            U256::from_be_slice(&self.fields[8]),
+            parity == 1,
+        )
+        .map_err(|_| "invalid transaction signature")?
+        .recover_address_from_prehash(&self.signing_hash())
+        .map_err(|_| "invalid transaction signature")
+    }
+
+    pub fn signing_hash(&self) -> B256 {
+        let mut fields = self.fields[..6].to_vec();
+        if let Some(chain_id) = self.chain_id {
+            let bytes = chain_id.to_be_bytes();
+            let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
+            fields.extend([bytes[first..].to_vec(), vec![], vec![]]);
+        }
+        keccak256(encode(&fields))
+    }
+}
+
+fn encode(fields: &[Vec<u8>]) -> Vec<u8> {
+    let mut stream = RlpStream::new_list(fields.len());
+    for field in fields {
+        stream.append(&field.as_slice());
+    }
+    stream.out().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::hex;
+
+    const INCIDENT: &str = "f88502a02000000000000000000000000000000000000000000000000000000000000000825208948cd843a5dfd59eaddac79a339ca8f5cbfb2b3f02865af3107a40008075a0fcebf0912eca7e2fa9783f26ff68aeaa1eaa4771b2bbd5963b02a648565e7a5aa01ba9d229e453e511bce1559900a756373b7642d7013bf6ac9be579f032c436fe";
+
+    #[test]
+    fn accepted_testnet_transaction_preserves_full_price_and_hash() {
+        let raw = hex::decode(INCIDENT).unwrap();
+        let tx = LegacyWire::decode(&raw).unwrap();
+        assert_eq!(tx.gas_price, U256::from(1) << 253);
+        assert_eq!(tx.chain_id, Some(41));
+        assert_eq!(tx.encoded(), raw);
+        // Independently calculated with Python Crypto.Hash.keccak from the native action bytes.
+        assert_eq!(
+            tx.hash().to_string(),
+            "0xba0585ef3661221f5aa4347e8487e0d5a1e8d1b85e0c2ddbdbba6371c3bb5cd5"
+        );
+        // Independently recovered with Python eth_account.Account.recover_transaction.
+        assert_eq!(
+            tx.recover_sender().unwrap().to_string().to_lowercase(),
+            "0xc96e7ddcd40638adef5f51adcd33d5e3f27c9f2a"
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_and_truncated_bytes() {
+        let mut raw = hex::decode(INCIDENT).unwrap();
+        raw.push(0);
+        assert!(LegacyWire::decode(&raw).is_err());
+        raw.truncate(raw.len() - 2);
+        assert!(LegacyWire::decode(&raw).is_err());
+    }
+}

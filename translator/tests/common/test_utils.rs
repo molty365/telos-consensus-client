@@ -445,9 +445,12 @@ pub fn compare_transaction(
     trx_index: usize,
     block_num: u32,
 ) {
-    match &tx.envelope {
+    let telos_translator_rs::transaction::TelosTxEnvelope::Ethereum(envelope) = &tx.envelope else {
+        panic!("wide legacy fixture requires a full-width comparison")
+    };
+    match envelope {
         TxEnvelope::Legacy(stx) => compare_legacy(stx, tx15, trx_index, block_num),
-        TxEnvelope::Eip1559(_stx) => compare_1559(&tx.envelope, tx15, trx_index, block_num),
+        TxEnvelope::Eip1559(_stx) => compare_1559(envelope, tx15, trx_index, block_num),
         _ => panic!("not implemented!"),
     }
 }

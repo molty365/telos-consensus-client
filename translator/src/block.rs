@@ -11,8 +11,7 @@ use crate::types::ship_types::{
 use crate::types::translator_types::{ChainId, NameToAddressCache};
 use alloy::primitives::{Bloom, Bytes, FixedBytes, B256, U256};
 use alloy_consensus::constants::{EMPTY_OMMER_ROOT_HASH, EMPTY_ROOT_HASH};
-use alloy_consensus::{Header, Transaction, TxEnvelope};
-use alloy_eips::eip2718::Encodable2718;
+use alloy_consensus::Header;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::ExecutionPayloadV1;
 use antelope::chain::checksum::Checksum256;
@@ -461,22 +460,18 @@ impl ProcessingEVMBlock {
             }
         }
 
-        let tx_root_hash =
-            ordered_trie_root_with_encoder(&self.transactions, |(tx, _receipt), buf| {
-                match &tx.envelope {
-                    TxEnvelope::Legacy(_stx) => tx.envelope.encode(buf),
-                    envelope => {
-                        buf.push(u8::from(envelope.tx_type()));
-
-                        if envelope.is_eip1559() {
-                            let stx = envelope.as_eip1559().unwrap();
-                            stx.tx().encode_with_signature_fields(stx.signature(), buf);
-                        } else {
-                            panic!("unimplemented tx type");
-                        }
-                    }
-                }
-            });
+        let trie_transactions = self
+            .transactions
+            .iter()
+            .map(|(tx, _receipt)| {
+                let mut encoded = Vec::new();
+                tx.envelope.encode_for_trie(&mut encoded)?;
+                Ok::<_, alloy_rlp::Error>(encoded)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let tx_root_hash = ordered_trie_root_with_encoder(&trie_transactions, |encoded, buf| {
+            buf.extend_from_slice(encoded)
+        });
         let receipts_root_hash =
             ordered_trie_root_with_encoder(&self.transactions, |(_trx, r), buf| r.encode(buf));
         let mut logs_bloom = Bloom::default();

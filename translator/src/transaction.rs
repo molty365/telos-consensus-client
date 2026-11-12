@@ -1,11 +1,12 @@
 use crate::rlp::telos_rlp_decode::TelosTxDecodable;
+use crate::rlp::wide_legacy::LegacyWire;
 use crate::types::evm_types::{PrintedReceipt, RawAction, TransferAction, WithdrawAction};
 use crate::types::translator_types::NameToAddressCache;
 use alloy::primitives::private::alloy_rlp::Error;
 use alloy::primitives::TxKind::Call;
 use alloy::primitives::{Address, Bloom, Log, Signature, B256, U256};
-use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
-use alloy_rlp::Decodable;
+use alloy_consensus::{SignableTransaction, Transaction, TxEnvelope, TxLegacy};
+use alloy_rlp::{Decodable, Encodable};
 use antelope::chain::checksum::Checksum256;
 use num_bigint::{BigUint, ToBigUint};
 use reth_primitives::{Receipt, ReceiptWithBloom};
@@ -31,13 +32,66 @@ pub fn make_unique_vrs(
 
 #[derive(Clone, Debug)]
 pub struct TelosEVMTransaction {
-    pub envelope: TxEnvelope,
+    pub envelope: TelosTxEnvelope,
     pub receipt: PrintedReceipt,
+}
+
+#[derive(Clone, Debug)]
+pub enum TelosTxEnvelope {
+    Ethereum(TxEnvelope),
+    WideLegacy(LegacyWire),
+}
+
+impl From<TxEnvelope> for TelosTxEnvelope {
+    fn from(value: TxEnvelope) -> Self {
+        Self::Ethereum(value)
+    }
+}
+
+impl TelosTxEnvelope {
+    pub fn tx_hash(&self) -> &B256 {
+        match self {
+            Self::Ethereum(tx) => tx.tx_hash(),
+            Self::WideLegacy(tx) => tx.hash(),
+        }
+    }
+
+    pub fn gas_limit(&self) -> u128 {
+        match self {
+            Self::Ethereum(tx) => tx.gas_limit(),
+            Self::WideLegacy(tx) => tx.gas_limit().into(),
+        }
+    }
+
+    pub fn encode_for_trie(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::WideLegacy(wire) => out.extend_from_slice(wire.encoded()),
+            Self::Ethereum(TxEnvelope::Legacy(tx)) => TxEnvelope::Legacy(tx.clone()).encode(out),
+            Self::Ethereum(TxEnvelope::Eip1559(tx)) => {
+                out.push(2);
+                tx.tx().encode_with_signature_fields(tx.signature(), out);
+            }
+            _ => {
+                return Err(Error::Custom(
+                    "Telos transaction type is unsupported in the trie",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode_2718(&self, out: &mut Vec<u8>) {
+        use alloy_eips::eip2718::Encodable2718;
+        match self {
+            Self::Ethereum(tx) => tx.encode_2718(out),
+            Self::WideLegacy(tx) => out.extend_from_slice(tx.encoded()),
+        }
+    }
 }
 
 impl TelosEVMTransaction {
     pub async fn from_raw_action(
-        _chain_id: u64,
+        chain_id: u64,
         trx_index: usize,
         block_hash: Checksum256,
         raw: RawAction,
@@ -45,9 +99,30 @@ impl TelosEVMTransaction {
     ) -> Result<Self, Error> {
         // TODO: Check for unsigned transactions and handle correctly
         // TODO: Set trx_index properly for signed and unsigned transactions
+        let type_bit = *raw
+            .tx
+            .first()
+            .ok_or(Error::Custom("raw EVM transaction is empty"))?;
         let tx_raw = &mut raw.tx.as_slice();
 
-        if tx_raw[0] >= 0xc0 && tx_raw[0] <= 0xfe {
+        if (0xc0..=0xfe).contains(&type_bit) {
+            // Retain U256 gas prices accepted by the native contract without changing signed bytes.
+            if raw.sender.is_none() {
+                if let Ok(wire) = LegacyWire::decode(&raw.tx) {
+                    if wire.gas_price > U256::from(u128::MAX) {
+                        if wire.chain_id.is_some_and(|id| id != chain_id) {
+                            return Err(Error::Custom(
+                                "wide legacy transaction has the wrong chain id",
+                            ));
+                        }
+                        wire.recover_sender().map_err(Error::Custom)?;
+                        return Ok(Self {
+                            envelope: TelosTxEnvelope::WideLegacy(wire),
+                            receipt,
+                        });
+                    }
+                }
+            }
             let mut signed_legacy_result = TxLegacy::decode_signed_fields(tx_raw);
             // If we fail to decode with the strict RLP from reth,
             // and we don't have a raw.sender which suggests a native signed trx
@@ -60,7 +135,9 @@ impl TelosEVMTransaction {
             if signed_legacy_result.is_err() {
                 let address = Address::from(
                     raw.sender
-                        .expect("Failed to get address from sender in unsigned transaction, signed_legacy_result is Err")
+                        .ok_or(Error::Custom(
+                            "unsigned Telos transaction is missing its native sender",
+                        ))?
                         .data,
                 );
                 let sig = make_unique_vrs(block_hash, address, trx_index);
@@ -69,7 +146,10 @@ impl TelosEVMTransaction {
                     Some(sig),
                 )?;
                 let envelope = TxEnvelope::Legacy(unsigned_legacy);
-                return Ok(TelosEVMTransaction { envelope, receipt });
+                return Ok(TelosEVMTransaction {
+                    envelope: envelope.into(),
+                    receipt,
+                });
             }
 
             let signed_legacy = signed_legacy_result.unwrap();
@@ -78,25 +158,36 @@ impl TelosEVMTransaction {
             if signed_legacy.signature().r().is_zero() && signed_legacy.signature().s().is_zero() {
                 let address = Address::from(
                     raw.sender
-                        .expect("Failed to get address from sender in unsigned transaction, signed_legacy signature is zero")
+                        .ok_or(Error::Custom(
+                            "zero-signature Telos transaction is missing its native sender",
+                        ))?
                         .data,
                 );
                 let sig = make_unique_vrs(block_hash, address, trx_index);
                 let unsigned_legacy = signed_legacy.strip_signature().into_signed(sig);
                 let envelope = TxEnvelope::Legacy(unsigned_legacy);
-                return Ok(TelosEVMTransaction { envelope, receipt });
+                return Ok(TelosEVMTransaction {
+                    envelope: envelope.into(),
+                    receipt,
+                });
             }
 
             let envelope = TxEnvelope::Legacy(signed_legacy);
-            Ok(TelosEVMTransaction { envelope, receipt })
+            Ok(TelosEVMTransaction {
+                envelope: envelope.into(),
+                receipt,
+            })
         } else {
             let type_bit = tx_raw[0];
             match type_bit {
                 2 => {
-                    let envelope = TxEnvelope::decode(tx_raw).unwrap();
-                    Ok(TelosEVMTransaction { envelope, receipt })
+                    let envelope = TxEnvelope::decode(tx_raw)?;
+                    Ok(TelosEVMTransaction {
+                        envelope: envelope.into(),
+                        receipt,
+                    })
                 }
-                _ => panic!("tx type {} not implemented!", type_bit),
+                _ => Err(Error::Custom("Telos transaction type is unsupported")),
             }
         }
     }
@@ -136,7 +227,7 @@ impl TelosEVMTransaction {
         tx_legacy.encode_with_signature_fields(&sig, &mut raw);
         let envelope = TxEnvelope::Legacy(signed_legacy);
         Ok(TelosEVMTransaction {
-            envelope,
+            envelope: envelope.into(),
             receipt: PrintedReceipt {
                 charged_gas: "".to_string(),
                 trx_index: trx_index as u16,
@@ -174,7 +265,7 @@ impl TelosEVMTransaction {
         let signed_legacy = tx_legacy.into_signed(sig);
         let envelope = TxEnvelope::Legacy(signed_legacy);
         TelosEVMTransaction {
-            envelope,
+            envelope: envelope.into(),
             receipt: PrintedReceipt {
                 charged_gas: "".to_string(),
                 trx_index: trx_index as u16,
