@@ -57,6 +57,14 @@ impl LegacyWire {
     /// Applies the existing Telos synthetic-signature convention to a native unsigned raw action.
     pub fn from_native_unsigned(raw: &[u8], signature: Signature) -> Result<Self, &'static str> {
         let list = Rlp::new(raw);
+        let encoded_len = list
+            .payload_info()
+            .map_err(|_| "invalid unsigned transaction header")?
+            .total();
+        if encoded_len > raw.len() || raw[encoded_len..].iter().any(|byte| *byte != 0x80) {
+            return Err("unsigned transaction has trailing nonempty values");
+        }
+        let list = Rlp::new(&raw[..encoded_len]);
         let count = list
             .item_count()
             .map_err(|_| "invalid unsigned transaction list")?;
@@ -177,5 +185,22 @@ mod tests {
         assert!(LegacyWire::decode(&raw).is_err());
         raw.truncate(raw.len() - 2);
         assert!(LegacyWire::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn unsigned_conversion_bounds_the_list_and_only_allows_existing_empty_padding() {
+        let signed = LegacyWire::decode(&hex::decode(INCIDENT).unwrap()).unwrap();
+        let raw = encode(&signed.fields[..6]);
+        let signature = Signature::from_rs_and_parity(U256::from(1), U256::from(2), 42u64).unwrap();
+        let expected = LegacyWire::from_native_unsigned(&raw, signature).unwrap();
+        let mut padded = raw.clone();
+        padded.extend([0x80, 0x80]);
+        assert_eq!(
+            LegacyWire::from_native_unsigned(&padded, signature).unwrap(),
+            expected
+        );
+        let mut invalid = raw;
+        invalid.push(1);
+        assert!(LegacyWire::from_native_unsigned(&invalid, signature).is_err());
     }
 }
