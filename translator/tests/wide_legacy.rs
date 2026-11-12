@@ -2,6 +2,7 @@ use alloy::primitives::{Address, Signature, TxKind, U256};
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
 use antelope::api::client::APIClient;
+use antelope::chain::checksum::Checksum160;
 use antelope::chain::checksum::Checksum256;
 use antelope::serializer::Packer;
 use telos_translator_rs::block::{ProcessingEVMBlock, ProcessingEVMBlockArgs};
@@ -96,6 +97,85 @@ async fn unprotected_wide_legacy_keeps_its_wire_signature() {
     assert_eq!(
         wire.hash().to_string(),
         "0x80c6623409b5817f2706efc40686f0076ba4c24e7b786b27d5eb6b48afbfcb8d"
+    );
+}
+
+#[tokio::test]
+async fn native_unsigned_wide_price_uses_existing_synthetic_signature() {
+    let signed = hex::decode(INCIDENT).unwrap();
+    let list = rlp::Rlp::new(&signed);
+    let first_six = (0..6)
+        .map(|i| list.at(i).unwrap().data().unwrap().to_vec())
+        .collect::<Vec<_>>();
+    let sender = Checksum160::from_hex("a81803217967f4a8e5306057ef75c452685613ab").unwrap();
+    let block_hash =
+        Checksum256::from_hex("1b1c496c4afd3afc8d0b349bf581c391f7f9b8119d9cf90257ae72932aac9a80")
+            .unwrap();
+    let expected = hex::decode("f88502a02000000000000000000000000000000000000000000000000000000000000000825208948cd843a5dfd59eaddac79a339ca8f5cbfb2b3f02865af3107a4000802aa01b1c496c4afd3afc8d0b349bf581c391f7f9b8119d9cf90257ae72932aac9a83a0a81803217967f4a8e5306057ef75c452685613ab000000000000000000000000").unwrap();
+    for zero_signature in [false, true] {
+        let mut fields = first_six.clone();
+        if zero_signature {
+            // The contract reads integer fields numerically before generating its synthetic tx.
+            fields[1].insert(0, 0);
+            fields.extend([vec![117], vec![], vec![]]);
+        }
+        let mut stream = rlp::RlpStream::new_list(fields.len());
+        for field in fields {
+            stream.append(&field.as_slice());
+        }
+        let tx = TelosEVMTransaction::from_raw_action(
+            41,
+            3,
+            block_hash,
+            RawAction {
+                tx: stream.out().to_vec(),
+                sender: Some(sender),
+                ..Default::default()
+            },
+            receipt(),
+        )
+        .await
+        .unwrap();
+        let TelosTxEnvelope::WideLegacy(wire) = &tx.envelope else {
+            panic!("not a wide legacy transaction")
+        };
+        assert_eq!(wire.chain_id, Some(3));
+        assert_eq!(wire.encoded(), expected);
+        assert_eq!(
+            wire.hash().to_string(),
+            "0x3493715736367ac81ca94fd69c95371eb3d3d6b83273528fc61617c69828356f"
+        );
+        let mut trie = Vec::new();
+        tx.envelope.encode_for_trie(&mut trie).unwrap();
+        assert_eq!(trie, expected);
+    }
+}
+
+#[tokio::test]
+async fn supplied_native_sender_does_not_replace_a_genuine_signature() {
+    let raw = hex::decode(INCIDENT).unwrap();
+    let tx = TelosEVMTransaction::from_raw_action(
+        41,
+        0,
+        Checksum256::default(),
+        RawAction {
+            tx: raw.clone(),
+            sender: Some(
+                Checksum160::from_hex("a81803217967f4a8e5306057ef75c452685613ab").unwrap(),
+            ),
+            ..Default::default()
+        },
+        receipt(),
+    )
+    .await
+    .unwrap();
+    let TelosTxEnvelope::WideLegacy(wire) = &tx.envelope else {
+        panic!("not a wide legacy transaction")
+    };
+    assert_eq!(wire.encoded(), raw);
+    assert_eq!(
+        wire.recover_sender().unwrap().to_string().to_lowercase(),
+        "0xc96e7ddcd40638adef5f51adcd33d5e3f27c9f2a"
     );
 }
 

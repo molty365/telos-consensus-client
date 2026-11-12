@@ -106,21 +106,31 @@ impl TelosEVMTransaction {
         let tx_raw = &mut raw.tx.as_slice();
 
         if (0xc0..=0xfe).contains(&type_bit) {
-            // Retain U256 gas prices accepted by the native contract without changing signed bytes.
-            if raw.sender.is_none() {
-                if let Ok(wire) = LegacyWire::decode(&raw.tx) {
+            // Preserve the ordinary native synthetic-signature convention for wide unsigned actions.
+            if let Some(sender) = raw.sender.as_ref() {
+                let signature = make_unique_vrs(block_hash, Address::from(sender.data), trx_index);
+                if let Ok(wire) = LegacyWire::from_native_unsigned(&raw.tx, signature) {
                     if wire.gas_price > U256::from(u128::MAX) {
-                        if wire.chain_id.is_some_and(|id| id != chain_id) {
-                            return Err(Error::Custom(
-                                "wide legacy transaction has the wrong chain id",
-                            ));
-                        }
-                        wire.recover_sender().map_err(Error::Custom)?;
                         return Ok(Self {
                             envelope: TelosTxEnvelope::WideLegacy(wire),
                             receipt,
                         });
                     }
+                }
+            }
+            // Retain U256 gas prices accepted by the native contract without changing signed bytes.
+            if let Ok(wire) = LegacyWire::decode(&raw.tx) {
+                if wire.gas_price > U256::from(u128::MAX) {
+                    if wire.chain_id.is_some_and(|id| id != chain_id) {
+                        return Err(Error::Custom(
+                            "wide legacy transaction has the wrong chain id",
+                        ));
+                    }
+                    wire.recover_sender().map_err(Error::Custom)?;
+                    return Ok(Self {
+                        envelope: TelosTxEnvelope::WideLegacy(wire),
+                        receipt,
+                    });
                 }
             }
             let mut signed_legacy_result = TxLegacy::decode_signed_fields(tx_raw);

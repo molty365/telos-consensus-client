@@ -54,6 +54,42 @@ impl LegacyWire {
         })
     }
 
+    /// Applies the existing Telos synthetic-signature convention to a native unsigned raw action.
+    pub fn from_native_unsigned(raw: &[u8], signature: Signature) -> Result<Self, &'static str> {
+        let list = Rlp::new(raw);
+        let count = list
+            .item_count()
+            .map_err(|_| "invalid unsigned transaction list")?;
+        if !list.is_list() || !matches!(count, 6 | 9) {
+            return Err("unsigned legacy transaction must contain six or nine fields");
+        }
+        let mut fields = (0..count)
+            .map(|i| {
+                list.at(i)
+                    .and_then(|field| field.data())
+                    .map(Vec::from)
+                    .map_err(|_| "invalid unsigned legacy transaction field")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if count == 9 && (fields[7].iter().any(|b| *b != 0) || fields[8].iter().any(|b| *b != 0)) {
+            return Err("transaction has a genuine signature");
+        }
+        fields.truncate(6);
+        for i in [0, 1, 2, 4] {
+            let first = fields[i]
+                .iter()
+                .position(|b| *b != 0)
+                .unwrap_or(fields[i].len());
+            fields[i].drain(..first);
+        }
+        fields.extend([
+            integer_bytes(U256::from(signature.v().to_u64())),
+            integer_bytes(signature.r()),
+            integer_bytes(signature.s()),
+        ]);
+        Self::decode(&encode(&fields))
+    }
+
     pub fn encoded(&self) -> &[u8] {
         &self.raw
     }
@@ -92,6 +128,12 @@ impl LegacyWire {
         }
         keccak256(encode(&fields))
     }
+}
+
+fn integer_bytes(value: U256) -> Vec<u8> {
+    let bytes = value.to_be_bytes::<32>();
+    let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
+    bytes[first..].to_vec()
 }
 
 fn encode(fields: &[Vec<u8>]) -> Vec<u8> {
